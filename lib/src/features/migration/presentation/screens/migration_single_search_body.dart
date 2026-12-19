@@ -30,6 +30,7 @@ import '../migration_block_reason_text.dart';
 import '../use_migration_runner.dart';
 import '../widgets/migration_candidate_inspector.dart';
 import '../widgets/migration_candidate_search_pane.dart';
+import '../widgets/migration_unmatched_dialog.dart';
 
 class MigrationSingleSearchBody extends HookConsumerWidget {
   const MigrationSingleSearchBody({
@@ -171,37 +172,44 @@ class MigrationSingleSearchBody extends HookConsumerWidget {
     Future<void> confirmAndCommit({required bool deleteSource}) async {
       final picked = selected.value;
       if (r == null || picked == null) return;
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(
-            deleteSource
-                ? l10n.migrateSeriesCount(1)
-                : l10n.copySeriesCount(1),
-          ),
-          content: Text(
-            deleteSource
-                ? l10n.migrationActionMigrateDescription
-                : l10n.migrationActionCopyDescription,
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(false),
-              child: Text(MaterialLocalizations.of(context).cancelButtonLabel),
+      final bool? confirmed;
+      UnmatchedConsent? consent;
+      if (deleteSource && r.entries.first.canMigrateAnyway) {
+        consent = await confirmMigrateAnyway(context, r.entries.first);
+        confirmed = consent != null;
+      } else {
+        confirmed = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: Text(
+              deleteSource
+                  ? l10n.migrateSeriesCount(1)
+                  : l10n.copySeriesCount(1),
             ),
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(true),
-              child: Text(
-                deleteSource
-                    ? l10n.migrationActionMigrate
-                    : l10n.migrationActionCopy,
+            content: Text(
+              deleteSource
+                  ? l10n.migrationActionMigrateDescription
+                  : l10n.migrationActionCopyDescription,
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(false),
+                child: Text(MaterialLocalizations.of(context).cancelButtonLabel),
               ),
-            ),
-          ],
-        ),
-        animationStyle: context.motionStyle,
-      );
-      if (ok != true || !context.mounted) return;
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(true),
+                child: Text(
+                  deleteSource
+                      ? l10n.migrationActionMigrate
+                      : l10n.migrationActionCopy,
+                ),
+              ),
+            ],
+          ),
+          animationStyle: context.motionStyle,
+        );
+      }
+      if (confirmed != true || !context.mounted) return;
 
       final messenger = ScaffoldMessenger.of(context);
       final snackBarMotionStyle = context.snackBarMotionStyle;
@@ -214,7 +222,11 @@ class MigrationSingleSearchBody extends HookConsumerWidget {
           await r.inspectTarget(sourceManga.id);
           if (r.isCancelled || !context.mounted) return;
         }
-        await r.commitOne(sourceManga.id, deleteSource: deleteSource);
+        await r.commitOne(
+          sourceManga.id,
+          deleteSource: deleteSource,
+          consent: consent,
+        );
       } finally {
         if (context.mounted) committing.value = false;
         onBusyChanged?.call(false);
@@ -323,8 +335,8 @@ class MigrationSingleSearchBody extends HookConsumerWidget {
             !busy &&
             picked != null &&
             !inspecting &&
-            !entry.blocksMigrate &&
-            (r.isMigratable(entry) || (failed && !entry.isSelfTarget));
+            (entry.canMigrateAnyway || !entry.blocksMigrate) &&
+            (r.isCopyable(entry) || (failed && !entry.isSelfTarget));
 
         final originText = migrationSeriesSubtitle(
           l10n,
@@ -403,37 +415,58 @@ class MigrationSingleSearchBody extends HookConsumerWidget {
                   horizontal: 24,
                   vertical: 14,
                 ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        originText,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: context.textTheme.bodySmall?.copyWith(
-                          color: context.colorScheme.onSurfaceVariant,
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final origin = Text(
+                      originText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: context.textTheme.bodySmall?.copyWith(
+                        color: context.colorScheme.onSurfaceVariant,
+                      ),
+                    );
+                    final buttons = [
+                      TextButton(
+                        onPressed: busy ? null : onBack,
+                        child: Text(l10n.back),
+                      ),
+                      TextButton(
+                        onPressed: canCopy
+                            ? () => confirmAndCommit(deleteSource: false)
+                            : null,
+                        child: Text(l10n.migrationActionCopy),
+                      ),
+                      FilledButton(
+                        onPressed: canMigrate
+                            ? () => confirmAndCommit(deleteSource: true)
+                            : null,
+                        child: Text(
+                          entry.canMigrateAnyway
+                              ? l10n.migrationMigrateAnyway
+                              : l10n.migrationActionMigrate,
                         ),
                       ),
-                    ),
-                    TextButton(
-                      onPressed: busy ? null : onBack,
-                      child: Text(l10n.back),
-                    ),
-                    const SizedBox(width: 8),
-                    TextButton(
-                      onPressed: canCopy
-                          ? () => confirmAndCommit(deleteSource: false)
-                          : null,
-                      child: Text(l10n.migrationActionCopy),
-                    ),
-                    const SizedBox(width: 8),
-                    FilledButton(
-                      onPressed: canMigrate
-                          ? () => confirmAndCommit(deleteSource: true)
-                          : null,
-                      child: Text(l10n.migrationActionMigrate),
-                    ),
-                  ],
+                    ];
+                    if (constraints.maxWidth < 480) {
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          origin,
+                          const SizedBox(height: 8),
+                          Wrap(
+                            alignment: WrapAlignment.end,
+                            spacing: 8,
+                            runSpacing: 4,
+                            children: buttons,
+                          ),
+                        ],
+                      );
+                    }
+                    return Row(
+                      spacing: 8,
+                      children: [Expanded(child: origin), ...buttons],
+                    );
+                  },
                 ),
               ),
             ],

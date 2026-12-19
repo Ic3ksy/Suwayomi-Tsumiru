@@ -32,6 +32,7 @@ Migrate a manga from one source to another (status/categories/progress/bookmarks
 
 - `data/migration_repository.dart` — sequential GraphQL; chapter matching by number (±0.01) → exact name → partial name; chapters updated one-by-one. `cancelMigration()` is `throw UnimplementedError`.
 - `controller/migration_controller.dart` — `MigrationExecution` notifier with **artificial progress delays**; global search via `rateLimitQueueProvider`.
+- Source chapters with progress but no match on the target block a migration (`MigrationBlockKind.unmatchedState`). "Migrate anyway" (single series or one row, never the batch action) lists them and passes their ids and the target shown to `BulkMigrationRunner.commitOne`, which refuses if the target changed since; the ids travel in `MigrationOption.acceptedUnmatchedChapterIds`, so the journal replays the same consent. Any other unmatched chapter, or any other block, still keeps the source. A retry asks again.
 - **Gotchas:** `migrateDownloads` and `migrateTracking` flags exist in the UI but are **not implemented**; cancel is unimplemented (controller fakes `cancelled`); progress percentages are cosmetic (real work happens at the 75%→100% step).
 
 ## offline

@@ -48,6 +48,23 @@ void main() {
     );
   });
 
+  test('lists every unmatched chapter that carries state, and only those', () {
+    final r = matchChapterState(
+      source: [
+        ch(id: 1, number: 1, read: true),
+        ch(id: 2, number: 2, read: true),
+        ch(id: 3, number: 3, bookmark: true),
+        ch(id: 4, number: 4, lastPage: 7),
+        ch(id: 5, number: 5),
+        ch(id: 6, number: -1, name: 'Extra', read: true),
+      ],
+      target: [ch(id: 11, number: 1)],
+    );
+    expect(r.unmatched.map((c) => c.id), [2, 3, 4, 6]);
+    expect(r.unmatchedState, 4);
+    expect(r.patches.single.id, 11);
+  });
+
   group('matchChapterState — monotonicity (never rewind/un-read)', () {
     test('several source chapters on one target take the max position', () {
       final r = matchChapterState(

@@ -40,6 +40,8 @@ abstract class MigrationOption with _$MigrationOption {
     @Default(true) bool deleteSource,
     // Preserve target tracker records unless overwrite is explicitly selected.
     @Default(false) bool overwriteExistingTracking,
+    // Source chapters whose unmatched progress the user agreed to lose.
+    @Default(<int>[]) List<int> acceptedUnmatchedChapterIds,
   }) = _MigrationOption;
 
   factory MigrationOption.fromJson(Map<String, dynamic> json) =>

@@ -185,4 +185,132 @@ void main() {
       },
     );
   }
+
+  group('unmatched chapters', () {
+    // Chapter 10 matches; read 11 and bookmarked 12 do not exist on the target.
+    Future<(MigrationCopyResult, List<String>)> copy(List<int> accepted) async {
+      final calls = <String>[];
+      final manga = testManga();
+      final chapter = testChapter();
+      final matched = chapter.copyWith(
+        id: 10,
+        user: chapter.user.copyWith(isRead: true),
+      );
+      final read = matched.copyWith(id: 11, chapterNumber: 11);
+      final bookmarked = chapter.copyWith(
+        id: 12,
+        chapterNumber: 12,
+        user: chapter.user.copyWith(isBookmarked: true),
+      );
+      final target = chapter.copyWith(id: 20, mangaId: 2);
+      final client = GraphQLClient(
+        cache: GraphQLCache(),
+        defaultPolicies: DefaultPolicies(
+          query: Policies(fetch: FetchPolicy.noCache),
+          mutate: Policies(fetch: FetchPolicy.noCache),
+        ),
+        link: Link.function((request, [forward]) async* {
+          final name = request.operation.document.definitions
+              .whereType<OperationDefinitionNode>()
+              .single
+              .name!
+              .value;
+          calls.add(name);
+          yield Response(
+            response: const {},
+            data: switch (name) {
+              'GetManga' => {
+                '__typename': 'Query',
+                'manga':
+                    (request.variables['id'] == 1
+                            ? manga
+                            : manga.copyWith(
+                                id: 2,
+                                user: manga.user.copyWith(inLibrary: false),
+                              ))
+                        .toJson(),
+              },
+              'GetChapterPage' => {
+                '__typename': 'Query',
+                'chapters': {
+                  '__typename': 'ChapterNodeList',
+                  'nodes': [
+                    matched.toJson(),
+                    read.toJson(),
+                    bookmarked.toJson(),
+                  ],
+                  'totalCount': 3,
+                  'pageInfo': {
+                    '__typename': 'PageInfo',
+                    'hasNextPage': false,
+                    'hasPreviousPage': false,
+                  },
+                },
+              },
+              'GetChaptersByMangaId' => {
+                '__typename': 'Mutation',
+                'fetchChapters': {
+                  '__typename': 'FetchChaptersPayload',
+                  'chapters': [target.toJson()],
+                },
+              },
+              'UpdateChapter' => {
+                '__typename': 'Mutation',
+                'updateChapter': {
+                  '__typename': 'UpdateChapterPayload',
+                  'chapter': target.toJson(),
+                },
+              },
+              'GetWebUiMangaMetas' => {
+                '__typename': 'Query',
+                'manga': {'__typename': 'MangaType', 'meta': []},
+              },
+              'SetWebUiMangaMetas' => {
+                '__typename': 'Mutation',
+                'setMangaMetas': {'__typename': 'SetMangaMetasPayload'},
+              },
+              'UpdateManga' => {
+                '__typename': 'Mutation',
+                'updateManga': {
+                  '__typename': 'UpdateMangaPayload',
+                  'manga': manga.copyWith(id: 2).toJson(),
+                },
+              },
+              _ => fail('Unexpected operation: $name'),
+            },
+          );
+        }),
+      );
+      final result = await MigrationRepositoryImpl(client).copyMangaData(
+        1,
+        2,
+        MigrationOption(
+          migrateCategories: false,
+          acceptedUnmatchedChapterIds: accepted,
+        ),
+      );
+      return (result, calls);
+    }
+
+    test('all accepted: the rest is copied and the copy succeeds', () async {
+      final (result, calls) = await copy([11, 12]);
+      expect(result.success, isTrue, reason: '${result.warnings}');
+      expect(result.migratedChapters, 1);
+      expect(result.warnings.single, contains('2 chapter(s)'));
+      expect(calls, contains('UpdateManga'));
+    });
+
+    for (final accepted in [<int>[], [11], [10, 99]]) {
+      test('accepting $accepted still fails and keeps the source', () async {
+        final (result, calls) = await copy(accepted);
+        expect(result.success, isFalse);
+        expect(
+          result.warnings.last,
+          contains('${accepted.contains(11) ? 1 : 2} chapter(s)'),
+        );
+        expect(result.warnings.last, contains('kept the source'));
+        expect(calls, isNot(contains('UpdateManga')));
+      });
+    }
+  });
 }

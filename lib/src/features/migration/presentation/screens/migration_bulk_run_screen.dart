@@ -37,6 +37,7 @@ import '../migration_block_reason_text.dart';
 import '../use_migration_runner.dart';
 import '../widgets/migration_candidate_inspector.dart';
 import '../widgets/migration_config_sheet.dart';
+import '../widgets/migration_unmatched_dialog.dart';
 
 class MigrationBulkRunScreen extends StatelessWidget {
   const MigrationBulkRunScreen({super.key, required this.data});
@@ -595,38 +596,50 @@ class MigrationBulkRunBody extends HookConsumerWidget {
     final l10n = context.l10n;
     final messenger = ScaffoldMessenger.of(context);
     final snackBarMotionStyle = context.snackBarMotionStyle;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(
-          deleteSource
-              ? l10n.migrateSeriesCount(1)
-              : l10n.copySeriesCount(1),
-        ),
-        content: Text(
-          deleteSource
-              ? l10n.migrationActionMigrateDescription
-              : l10n.migrationActionCopyDescription,
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: Text(MaterialLocalizations.of(context).cancelButtonLabel),
+    final entry = r.entries.firstWhere((e) => e.fromMangaId == fromMangaId);
+    final bool? confirmed;
+    UnmatchedConsent? consent;
+    if (deleteSource && entry.canMigrateAnyway) {
+      consent = await confirmMigrateAnyway(context, entry);
+      confirmed = consent != null;
+    } else {
+      confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(
+            deleteSource
+                ? l10n.migrateSeriesCount(1)
+                : l10n.copySeriesCount(1),
           ),
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: Text(
-              deleteSource
-                  ? l10n.migrationActionMigrate
-                  : l10n.migrationActionCopy,
+          content: Text(
+            deleteSource
+                ? l10n.migrationActionMigrateDescription
+                : l10n.migrationActionCopyDescription,
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: Text(MaterialLocalizations.of(context).cancelButtonLabel),
             ),
-          ),
-        ],
-      ),
-      animationStyle: context.motionStyle,
-    );
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: Text(
+                deleteSource
+                    ? l10n.migrationActionMigrate
+                    : l10n.migrationActionCopy,
+              ),
+            ),
+          ],
+        ),
+        animationStyle: context.motionStyle,
+      );
+    }
     if (confirmed != true || !context.mounted) return;
-    await r.commitOne(fromMangaId, deleteSource: deleteSource);
+    await r.commitOne(
+      fromMangaId,
+      deleteSource: deleteSource,
+      consent: consent,
+    );
     if (r.isCancelled) return;
     int? migratedToId;
     if (deleteSource && data.mangaIds.length == 1) {
@@ -745,6 +758,11 @@ String? _failureDetail(BulkMigrationEntry e) {
 
 String? _blockedReason(BuildContext context, BulkMigrationEntry e) =>
     migrationBlockReasonText(context.l10n, e);
+
+String _migrateRowLabel(BuildContext context, BulkMigrationEntry e) =>
+    e.canMigrateAnyway
+    ? context.l10n.migrationMigrateAnyway
+    : context.l10n.migrationMigrateNow;
 
 String _originSubtitle(BuildContext context, BulkMigrationEntry e) =>
     migrationSeriesSubtitle(
@@ -996,10 +1014,10 @@ class _Row extends StatelessWidget {
                           child: Text(l10n.migrationSkip),
                         ),
                         if (!searching && targetId != null) ...[
-                          if (!entry.blocksMigrate)
+                          if (entry.canMigrateAnyway || !entry.blocksMigrate)
                             TextButton(
                               onPressed: () => onCommitRow(true),
-                              child: Text(l10n.migrationMigrateNow),
+                              child: Text(_migrateRowLabel(context, entry)),
                             ),
                           TextButton(
                             onPressed: () => onCommitRow(false),
@@ -1008,7 +1026,9 @@ class _Row extends StatelessWidget {
                         ],
                       ],
                     ];
-                    if (constraints.maxWidth >= 680) {
+                    // Blocked rows show a reason beside every action.
+                    if (constraints.maxWidth >=
+                        (entry.canMigrateAnyway ? 900 : 680)) {
                       return Row(
                         children: [
                           Expanded(child: statusWidget),
@@ -1454,10 +1474,10 @@ class _ActionMenu extends StatelessWidget {
         if (hasMatch) ...[
           PopupMenuItem(
             value: 'migrate',
-            enabled: !entry.blocksMigrate,
+            enabled: entry.canMigrateAnyway || !entry.blocksMigrate,
             child: ChapterMenuRow(
               icon: FluentIcons.arrow_swap_24_regular,
-              label: l10n.migrationMigrateNow,
+              label: _migrateRowLabel(context, entry),
             ),
           ),
           PopupMenuItem(

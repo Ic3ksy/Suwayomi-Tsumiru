@@ -33,12 +33,15 @@ import 'package:tsumiru/src/features/manga_book/domain/manga/graphql/__generated
 import 'package:tsumiru/src/features/manga_book/domain/manga/manga_model.dart';
 import 'package:tsumiru/src/features/migration/controller/migration_controller.dart';
 import 'package:tsumiru/src/features/migration/data/migration_repository.dart';
+import 'package:tsumiru/src/features/migration/domain/bulk_migration_types.dart';
+import 'package:tsumiru/src/features/migration/domain/chapter_matcher.dart';
 import 'package:tsumiru/src/features/migration/domain/migration_models.dart';
 import 'package:tsumiru/src/features/migration/presentation/screens/migration_bulk_run_screen.dart';
 import 'package:tsumiru/src/features/migration/presentation/screens/migration_global_search_screen.dart';
 import 'package:tsumiru/src/features/migration/presentation/screens/migration_single_search_body.dart';
 import 'package:tsumiru/src/features/migration/presentation/widgets/migration_candidate_inspector.dart';
 import 'package:tsumiru/src/features/migration/presentation/widgets/migration_candidate_search_pane.dart';
+import 'package:tsumiru/src/features/migration/presentation/widgets/migration_unmatched_dialog.dart';
 import 'package:tsumiru/src/features/offline/data/background/catchup_work_spec.dart';
 import 'package:tsumiru/src/features/offline/data/offline_server_identity_repository.dart';
 import 'package:tsumiru/src/global_providers/global_providers.dart';
@@ -252,11 +255,15 @@ Future<ProviderContainer> _runContainer({
   return container;
 }
 
-Widget _app(ProviderContainer container, Widget screen) =>
+Widget _app(ProviderContainer container, Widget screen, {Locale? locale}) =>
     UncontrolledProviderScope(
       container: container,
       child: MaterialApp(
-        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        locale: locale,
+        localizationsDelegates: const [
+          AppLocalizations.delegate,
+          ...GlobalMaterialLocalizations.delegates,
+        ],
         supportedLocales: AppLocalizations.supportedLocales,
         home: screen,
       ),
@@ -394,7 +401,10 @@ void main() {
       UncontrolledProviderScope(
         container: container,
         child: const MaterialApp(
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          localizationsDelegates: [
+          AppLocalizations.delegate,
+          ...GlobalMaterialLocalizations.delegates,
+        ],
           supportedLocales: AppLocalizations.supportedLocales,
           home: MigrationBulkRunScreen(
             data: MigrationBulkRunData(
@@ -560,6 +570,19 @@ void main() {
       find.widgetWithText(TextButton, l10n.migrationMigrateNow),
       findsNothing,
     );
+    // The batch action stays blocked; only the row offers to migrate anyway.
+    expect(
+      tester
+          .widget<FilledButton>(
+            find.widgetWithText(FilledButton, l10n.migrateSeriesCount(0)),
+          )
+          .onPressed,
+      isNull,
+    );
+    expect(
+      find.widgetWithText(TextButton, l10n.migrationMigrateAnyway),
+      findsOneWidget,
+    );
     expect(
       tester
           .widget<TextButton>(
@@ -625,12 +648,12 @@ void main() {
       findsOneWidget,
     );
     expect(
-      tester
-          .widget<FilledButton>(
-            find.widgetWithText(FilledButton, l10n.migrationActionMigrate),
-          )
-          .onPressed,
-      isNull,
+      find.widgetWithText(FilledButton, l10n.migrationActionMigrate),
+      findsNothing,
+    );
+    expect(
+      find.widgetWithText(FilledButton, l10n.migrationMigrateAnyway),
+      findsOneWidget,
     );
     expect(
       tester
@@ -978,6 +1001,209 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  for (final (name, size, single, windowed) in [
+    ('single series, wide', const Size(1400, 1000), true, false),
+    ('single series, phone', const Size(320, 640), true, false),
+    ('bulk row, wide', const Size(1400, 1000), false, true),
+    ('bulk row, narrow window', const Size(700, 900), false, true),
+    ('bulk row, phone menu', const Size(320, 640), false, false),
+  ]) {
+    testWidgets('Migrate anyway lists what is lost, then migrates: $name', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = size;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final migration = _RecordingMigration();
+      final container = await _runContainer(
+        source: _StaticSearchSource(
+          MangaPage(
+            mangas: [
+              testManga().copyWith(
+                id: 2,
+                title: 'Target Series',
+                sourceId: _source.id,
+              ),
+            ],
+            hasNextPage: false,
+          ),
+        ),
+        migration: migration,
+        chapters: _MismatchedChapters.new,
+      );
+      addTearDown(container.dispose);
+      const data = MigrationBulkRunData(
+        mangaIds: [1],
+        targetSourceIds: ['target'],
+        options: MigrationOption(),
+      );
+      int? migratedTo;
+      await tester.pumpWidget(
+        _app(
+          container,
+          locale: const Locale('fr'),
+          Scaffold(
+            body: single
+                ? MigrationSingleSearchBody(
+                    data: data,
+                    sourceManga: testManga(),
+                    onBack: () {},
+                    onFinished: (id) => migratedTo = id,
+                  )
+                : MigrationBulkRunBody(
+                    data: data,
+                    onBack: () {},
+                    onFinished: (id) => migratedTo = id,
+                    windowed: windowed,
+                  ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final l10n = AppLocalizations.of(tester.element(find.byType(Scaffold).first))!;
+      expect(l10n.migrationMigrateAnyway, 'Migrer quand même');
+
+      Future<void> open() async {
+        if (!single && !windowed) {
+          await tester.tap(find.byIcon(FluentIcons.more_vertical_24_regular));
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(find.text(l10n.migrationMigrateAnyway));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      }
+
+      Finder inDialog(String text) => find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text(text),
+      );
+
+      await open();
+      expect(
+        inDialog(l10n.migrationMigrateAnywayWarning(1, 'Hanging source')),
+        findsOneWidget,
+      );
+      expect(inDialog('Chapter 5'), findsOneWidget);
+      expect(inDialog(l10n.migrationChapterRead), findsOneWidget);
+      await tester.tap(
+        inDialog(
+          MaterialLocalizations.of(
+            tester.element(find.byType(AlertDialog)),
+          ).cancelButtonLabel,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(migration.accepted, isEmpty);
+      expect(migration.removed, isEmpty);
+
+      await open();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(FilledButton),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(migration.accepted, [
+        [50],
+      ]);
+      expect(migration.removed, [1]);
+      expect(migratedTo, 2);
+      expect(tester.takeException(), isNull);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('the Migrate anyway list scrolls and names each state', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 568);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final entry = BulkMigrationEntry(fromMangaId: 1, fromTitle: 'M')
+      ..toMangaId = 2
+      ..toSourceName = 'B'
+      ..unmatchedChapters = [
+        for (var i = 40; i > 0; i--)
+          ChapterState(
+            id: i,
+            chapterNumber: i.toDouble(),
+            name: i == 1 ? '' : 'Titre $i',
+            isRead: i == 1,
+            isBookmarked: i <= 2,
+            lastPageRead: 3,
+          ),
+      ];
+    UnmatchedConsent? accepted;
+    await tester.pumpWidget(
+      MaterialApp(
+        locale: const Locale('fr'),
+        localizationsDelegates: const [
+          AppLocalizations.delegate,
+          ...GlobalMaterialLocalizations.delegates,
+        ],
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async =>
+                accepted = await confirmMigrateAnyway(context, entry),
+            child: const Text('open'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    Future<void> reveal(String text) => tester.scrollUntilVisible(
+      find.text(text),
+      60,
+      scrollable: find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(Scrollable),
+      ),
+    );
+    await reveal('Chapitre 1');
+    await reveal('Lu · Marque-pages');
+    await reveal('En cours · Marque-pages');
+    await reveal('Titre 40');
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byType(FilledButton));
+    await tester.pumpAndSettle();
+    expect(accepted!.toMangaId, 2);
+    expect(accepted!.chapterIds, [for (var i = 1; i <= 40; i++) i]);
+  });
+}
+
+class _RecordingMigration extends _SucceedingMigration {
+  final accepted = <List<int>>[];
+  final removed = <int>[];
+
+  @override
+  Future<MigrationCopyResult> copyMangaData(
+    int fromMangaId,
+    int toMangaId,
+    MigrationOption options, [
+    BuildContext? context,
+  ]) {
+    accepted.add(options.acceptedUnmatchedChapterIds);
+    return super.copyMangaData(fromMangaId, toMangaId, options, context);
+  }
+
+  @override
+  Future<({bool success, List<String> warnings})> removeSourceManga(
+    int fromMangaId, {
+    List<int>? copiedSourceRecordIds,
+  }) {
+    removed.add(fromMangaId);
+    return super.removeSourceManga(fromMangaId);
+  }
 }
 
 class _SucceedingMigration extends _MatchingMigration {

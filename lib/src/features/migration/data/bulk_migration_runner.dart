@@ -267,9 +267,9 @@ class BulkMigrationRunner extends ChangeNotifier {
       return;
     }
     e.fromChaptersError = null;
-    e.toUnmatchedState = target == null
-        ? 0
-        : matchChapterState(source: source, target: target).unmatchedState;
+    e.unmatchedChapters = target == null
+        ? const []
+        : matchChapterState(source: source, target: target).unmatched;
     e.targetInspected = true;
     notifyListeners();
   }
@@ -348,10 +348,27 @@ class BulkMigrationRunner extends ChangeNotifier {
   bool isMigratable(BulkMigrationEntry e) =>
       isCopyable(e) && !e.blocksMigrate;
 
-  Future<void> commitOne(int fromMangaId, {required bool deleteSource}) async {
+  /// [consent] applies to this attempt and its target only; a retry asks again.
+  Future<void> commitOne(
+    int fromMangaId, {
+    required bool deleteSource,
+    UnmatchedConsent? consent,
+  }) async {
     final e = _byId(fromMangaId);
     if (e == null || e.toMangaId == null) return;
     if (_inFlight.contains(fromMangaId)) return;
+    if (consent != null && e.toMangaId != consent.toMangaId) {
+      e.lastDeleteSource = deleteSource;
+      _refuse(e);
+      return;
+    }
+    final acceptedIds = consent?.chapterIds ?? const <int>[];
+    // Confirming again after a failure must recheck what would be lost.
+    if (consent != null &&
+        (e.phase == BulkEntryPhase.failed ||
+            e.phase == BulkEntryPhase.dirtyBlocked)) {
+      retryEntry(fromMangaId);
+    }
     // A row action is explicit approval of its match.
     if (e.phase == BulkEntryPhase.needsReview) {
       _set(e, BulkEntryPhase.ready);
@@ -372,7 +389,7 @@ class BulkMigrationRunner extends ChangeNotifier {
         if (!e.targetInspected ||
             e.toMangaId != toId ||
             e.phase != BulkEntryPhase.ready ||
-            e.blocksMigrate) {
+            e.blocksMigrateWith(acceptedIds)) {
           _refuse(e);
           return;
         }
@@ -380,7 +397,11 @@ class BulkMigrationRunner extends ChangeNotifier {
         _refuse(e);
         return;
       }
-      final snapshot = _capture(e, deleteSource);
+      final snapshot = _capture(
+        e,
+        deleteSource,
+        acceptedUnmatchedChapterIds: deleteSource ? acceptedIds : const [],
+      );
       await semaphore.withPermit(() => _commitOne(e, snapshot), _token);
     } finally {
       _inFlight.remove(fromMangaId);
@@ -395,13 +416,18 @@ class BulkMigrationRunner extends ChangeNotifier {
   }
 
   // Pin each row's inputs so concurrent rows cannot change its mode or target.
-  _CommitSnapshot _capture(BulkMigrationEntry e, bool deleteSource) {
+  _CommitSnapshot _capture(
+    BulkMigrationEntry e,
+    bool deleteSource, {
+    List<int> acceptedUnmatchedChapterIds = const [],
+  }) {
     e.lastDeleteSource = deleteSource;
     return _CommitSnapshot(
       deleteSource: deleteSource,
       options: options.copyWith(
         deleteSource: deleteSource,
         overwriteExistingTracking: e.overwriteTracking,
+        acceptedUnmatchedChapterIds: acceptedUnmatchedChapterIds,
       ),
       toMangaId: e.toMangaId!,
       inspectionGeneration: e.inspectionGeneration,
@@ -415,7 +441,11 @@ class BulkMigrationRunner extends ChangeNotifier {
       return false;
     }
     if (e.isSelfTarget) return false;
-    if (s.deleteSource && (!e.targetInspected || e.blocksMigrate)) return false;
+    if (s.deleteSource &&
+        (!e.targetInspected ||
+            e.blocksMigrateWith(s.options.acceptedUnmatchedChapterIds))) {
+      return false;
+    }
     return true;
   }
 
@@ -674,7 +704,7 @@ class BulkMigrationRunner extends ChangeNotifier {
     e.toChaptersError = null;
     e.targetEmpty = false;
     e.fromChaptersError = null;
-    e.toUnmatchedState = 0;
+    e.unmatchedChapters = const [];
     e.targetInLibrary = false;
     e.collidingTrackerIds = const {};
     e.overwriteTracking = false;

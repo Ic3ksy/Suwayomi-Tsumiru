@@ -2800,6 +2800,30 @@
       }
     }
   },
+  "migrationMigrateAnyway": "Migrate anyway",
+  "@migrationMigrateAnyway": {
+    "description": "Migrates a series although some read chapters have no match on the new source"
+  },
+  "migrationMigrateAnywayWarning": "The original series will be removed. {count, plural, =1{Progress on this chapter, which has no match on {source}, will be lost:} other{Progress on these {count} chapters, which have no match on {source}, will be lost:}}",
+  "@migrationMigrateAnywayWarning": {
+    "description": "Shown above the list of chapters whose progress will be lost",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "source": {
+        "type": "String"
+      }
+    }
+  },
+  "migrationChapterRead": "Read",
+  "@migrationChapterRead": {
+    "description": "State of a chapter whose progress will be lost: fully read"
+  },
+  "migrationChapterInProgress": "In progress",
+  "@migrationChapterInProgress": {
+    "description": "State of a chapter whose progress will be lost: partly read"
+  },
   "migrationBlockedChaptersUnavailable": "Couldn't load chapters from {source}",
   "@migrationBlockedChaptersUnavailable": {
     "description": "Reason shown when the target source's chapters could not be loaded",

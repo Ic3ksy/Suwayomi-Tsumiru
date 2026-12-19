@@ -44,13 +44,16 @@ class ChapterPatch {
 class ChapterMatchResult {
   const ChapterMatchResult({
     required this.patches,
-    required this.unmatchedState,
+    required this.unmatched,
   });
 
   final List<ChapterPatch> patches;
 
-  /// Source chapters with unmatched state; callers must retain the source.
-  final int unmatchedState;
+  /// Source chapters with unmatched state; callers must retain the source
+  /// unless the user accepted losing them.
+  final List<ChapterState> unmatched;
+
+  int get unmatchedState => unmatched.length;
 }
 
 // Negative chapter numbers are unknown placeholders, not progress.
@@ -73,7 +76,7 @@ ChapterMatchResult matchChapterState({
   // Seed from target state so multiple source matches cannot reduce progress.
   final merged = <int, ({bool read, bool bookmark, int lastPage})>{};
   final targetById = {for (final c in target) c.id: c};
-  var unmatchedState = 0;
+  final unmatched = <ChapterState>[];
 
   for (final s in source) {
     final hasState = s.isRead || s.isBookmarked || s.lastPageRead > 0;
@@ -94,7 +97,7 @@ ChapterMatchResult matchChapterState({
     }
 
     if (match == null) {
-      unmatchedState++;
+      unmatched.add(s);
       continue;
     }
 
@@ -125,7 +128,7 @@ ChapterMatchResult matchChapterState({
     }
   }
 
-  return ChapterMatchResult(patches: patches, unmatchedState: unmatchedState);
+  return ChapterMatchResult(patches: patches, unmatched: unmatched);
 }
 
 /// Links download IDs using chapter matching rules; each target is claimed at most once.

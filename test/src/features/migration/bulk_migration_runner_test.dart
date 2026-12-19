@@ -4,6 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -22,6 +25,9 @@ class FakeMigrationRepository implements MigrationRepository {
 
   /// Records the overwrite flag each copy was called with, keyed by fromMangaId.
   final Map<int, bool> copyOverwriteFlags = {};
+
+  /// Accepted chapter IDs of each copy, in call order.
+  final List<List<int>> copyAccepted = [];
 
   /// fromMangaId → number of times to fail copy before succeeding.
   final Map<int, int> copyFailuresRemaining;
@@ -57,6 +63,7 @@ class FakeMigrationRepository implements MigrationRepository {
   ]) async {
     copyCalls.add(fromMangaId);
     copyOverwriteFlags[fromMangaId] = options.overwriteExistingTracking;
+    copyAccepted.add(options.acceptedUnmatchedChapterIds);
     final remaining = copyFailuresRemaining[fromMangaId] ?? 0;
     if (remaining > 0) {
       copyFailuresRemaining[fromMangaId] = remaining - 1;
@@ -370,6 +377,245 @@ void main() {
 
       await check(deleteSource: true);
       await check(deleteSource: false);
+    });
+  });
+
+  group('migrate anyway', () {
+    ChapterState chapter(int id, double number, {bool read = false}) =>
+        ChapterState(
+          id: id,
+          chapterNumber: number,
+          name: 'c$number',
+          isRead: read,
+          isBookmarked: false,
+          lastPageRead: 0,
+        );
+
+    late List<ChapterState> source;
+    setUp(() => source = [chapter(5, 5, read: true), chapter(6, 6, read: true)]);
+
+    BulkMigrationRunner build(
+      FakeMigrationRepository repo, {
+      Future<List<ChapterState>?> Function(int)? target,
+      DirtyGate? dirtyGate,
+      BulkMigrationEntry? row,
+    }) => makeRunner(
+      repo: repo,
+      journal: journal,
+      entries: [row ?? entry(1, to: 100)],
+      dirtyGate: dirtyGate,
+      loadTargetChapters: target ?? (_) async => [chapter(10, 1)],
+      loadSourceChapters: (_) async => source,
+    );
+
+    test('migrates and removes the source once every chapter is accepted', () async {
+      final repo = FakeMigrationRepository();
+      final runner = build(repo);
+      await runner.inspectTarget(1);
+      final e = runner.entries.single;
+      expect(e.unmatchedChapters.map((c) => c.id), [5, 6]);
+      expect(e.blocksMigrate, isTrue);
+      expect(e.canMigrateAnyway, isTrue);
+      expect(runner.isMigratable(e), isFalse);
+      await runner.commitOne(
+        1,
+        deleteSource: true,
+        consent: (toMangaId: 100, chapterIds: [5, 6]),
+      );
+      expect(e.phase, BulkEntryPhase.done);
+      expect(repo.copyAccepted, [
+        [5, 6],
+      ]);
+      expect(repo.removeCalls, [1]);
+      expect(journal.entries(), isEmpty);
+    });
+
+    test('refuses when a chapter was not accepted', () async {
+      for (final accepted in [<int>[], [5]]) {
+        final repo = FakeMigrationRepository();
+        final runner = build(repo);
+        await runner.commitOne(
+          1,
+          deleteSource: true,
+          consent: (toMangaId: 100, chapterIds: accepted),
+        );
+        expect(runner.entries.single.phase, BulkEntryPhase.failed);
+        expect(repo.copyCalls, isEmpty);
+        expect(repo.removeCalls, isEmpty);
+      }
+    });
+
+    test('never bypasses another block', () async {
+      final blocked = <MigrationBlockKind, BulkMigrationRunner Function(FakeMigrationRepository)>{
+        MigrationBlockKind.targetEmpty: (repo) =>
+            build(repo, target: (_) async => const []),
+        MigrationBlockKind.targetChaptersUnavailable: (repo) =>
+            build(repo, target: (_) async => null),
+        MigrationBlockKind.selfTarget: (repo) =>
+            build(repo, row: entry(1, to: 1)),
+      };
+      for (final MapEntry(:key, :value) in blocked.entries) {
+        final repo = FakeMigrationRepository();
+        final runner = value(repo);
+        await runner.commitOne(
+          1,
+          deleteSource: true,
+          consent: (
+            toMangaId: runner.entries.single.toMangaId!,
+            chapterIds: [5, 6],
+          ),
+        );
+        expect(runner.entries.single.blockKind, key);
+        expect(runner.entries.single.canMigrateAnyway, isFalse);
+        expect(runner.entries.single.phase, BulkEntryPhase.failed);
+        expect(repo.copyCalls, isEmpty);
+        expect(repo.removeCalls, isEmpty);
+      }
+    });
+
+    test('the batch action still refuses the row', () async {
+      final repo = FakeMigrationRepository();
+      final runner = build(repo);
+      await runner.commit(deleteSource: true);
+      expect(runner.entries.single.phase, BulkEntryPhase.failed);
+      expect(repo.copyCalls, isEmpty);
+    });
+
+    test('a copy never carries an acceptance', () async {
+      final repo = FakeMigrationRepository();
+      await build(repo).commitOne(
+        1,
+        deleteSource: false,
+        consent: (toMangaId: 100, chapterIds: [5, 6]),
+      );
+      expect(repo.copyAccepted, [isEmpty]);
+      expect(repo.removeCalls, isEmpty);
+    });
+
+    test('Retry needs a new acceptance, which rechecks the chapters', () async {
+      final repo = FakeMigrationRepository(copyFailuresRemaining: {1: 1});
+      final runner = build(repo);
+      Future<void> accept(List<int> ids) => runner.commitOne(
+        1,
+        deleteSource: true,
+        consent: (toMangaId: 100, chapterIds: ids),
+      );
+      final e = runner.entries.single;
+      await accept([5, 6]);
+      expect(e.phase, BulkEntryPhase.failed);
+      expect(repo.copyCalls, [1]);
+
+      await runner.retryOne(1);
+      expect(e.phase, BulkEntryPhase.failed);
+      expect(e.canMigrateAnyway, isTrue);
+      expect(repo.copyCalls, [1], reason: 'the first consent is spent');
+
+      source = [...source, chapter(7, 7, read: true)];
+      await accept([5, 6]);
+      expect(e.phase, BulkEntryPhase.failed);
+      expect(e.unmatchedChapters.map((c) => c.id), [5, 6, 7]);
+      expect(repo.copyCalls, [1], reason: 'chapter 7 was never shown');
+
+      await accept([5, 6, 7]);
+      expect(e.phase, BulkEntryPhase.done);
+      expect(repo.removeCalls, [1]);
+    });
+
+    test('a target changed since the confirmation is refused', () async {
+      final repo = FakeMigrationRepository();
+      final runner = build(repo);
+      await runner.inspectTarget(1);
+      // Same chapters missing on the new target, so only the target differs.
+      runner.overrideTarget(1, 200, 'T200');
+      await runner.commitOne(
+        1,
+        deleteSource: true,
+        consent: (toMangaId: 100, chapterIds: [5, 6]),
+      );
+      expect(runner.entries.single.phase, BulkEntryPhase.failed);
+      expect(repo.copyCalls, isEmpty);
+      expect(repo.removeCalls, isEmpty);
+      expect(journal.entries(), isEmpty);
+    });
+
+    test('a target changed while waiting for a slot is refused', () async {
+      final repo = FakeMigrationRepository();
+      final runner = build(repo);
+      final gate = Completer<void>();
+      final held = [
+        for (var i = 0; i < 3; i++)
+          runner.semaphore.withPermit(() => gate.future, CancelToken()),
+      ];
+      final commit = runner.commitOne(
+        1,
+        deleteSource: true,
+        consent: (toMangaId: 100, chapterIds: [5, 6]),
+      );
+      await pumpEventQueue();
+      runner.entries.single.toMangaId = 200;
+      gate.complete();
+      await Future.wait([...held, commit]);
+      expect(runner.entries.single.phase, BulkEntryPhase.failed);
+      expect(repo.copyCalls, isEmpty);
+      expect(repo.removeCalls, isEmpty);
+    });
+
+    test('a chapter found missing while queued drops the acceptance', () async {
+      final repo = FakeMigrationRepository();
+      late final BulkMigrationRunner runner;
+      runner = build(
+        repo,
+        dirtyGate: (_, _) async {
+          runner.entries.single.unmatchedChapters = [
+            ...source,
+            chapter(7, 7, read: true),
+          ];
+          return true;
+        },
+      );
+      await runner.commitOne(
+        1,
+        deleteSource: true,
+        consent: (toMangaId: 100, chapterIds: [5, 6]),
+      );
+      expect(runner.entries.single.phase, BulkEntryPhase.failed);
+      expect(repo.copyCalls, isEmpty);
+    });
+
+    test('the journal keeps the acceptance for recovery', () async {
+      final prefs = await SharedPreferences.getInstance();
+      await journal.put(
+        const MigrationJournalEntry(
+          fromMangaId: 1,
+          toMangaId: 100,
+          state: MigrationPairState.copying,
+          options: MigrationOption(acceptedUnmatchedChapterIds: [5, 6]),
+        ),
+      );
+      final restarted = MigrationJournal(prefs);
+      expect(
+        restarted.entryFor(1)!.options.acceptedUnmatchedChapterIds,
+        [5, 6],
+      );
+      final repo = FakeMigrationRepository();
+      await makeRunner(repo: repo, journal: restarted, entries: []).recover();
+      expect(repo.copyAccepted, [
+        [5, 6],
+      ]);
+      expect(repo.removeCalls, [1]);
+    });
+
+    test('a journal written before this option still loads', () async {
+      final options = const MigrationOption(migrateTracking: true).toJson()
+        ..remove('acceptedUnmatchedChapterIds');
+      SharedPreferences.setMockInitialValues({
+        MigrationJournal.prefsKey: jsonEncode([
+          {'from': 1, 'to': 2, 'state': 'copying', 'opts': options, 'recs': []},
+        ]),
+      });
+      final old = MigrationJournal(await SharedPreferences.getInstance());
+      expect(old.entryFor(1)!.options.migrateTracking, isTrue);
+      expect(old.entryFor(1)!.options.acceptedUnmatchedChapterIds, isEmpty);
     });
   });
 

@@ -298,8 +298,13 @@ class MigrationRepositoryImpl implements MigrationRepository {
               source: sourceChapters.map(toState).toList(),
               target: targetChapters.map(toState).toList(),
             );
-            // Unmatched chapter state must block source deletion.
-            final int unmatchedState = matchResult.unmatchedState;
+            // Unmatched chapter state must block source deletion unless accepted.
+            final acceptedIds = options.acceptedUnmatchedChapterIds.toSet();
+            final int unmatchedState = matchResult.unmatched
+                .where((c) => !acceptedIds.contains(c.id))
+                .length;
+            final int acceptedState =
+                matchResult.unmatchedState - unmatchedState;
 
             final chapterUpdates = matchResult.patches
                 .map(
@@ -345,6 +350,11 @@ class MigrationRepositoryImpl implements MigrationRepository {
               }
             }
 
+            if (acceptedState > 0) {
+              warnings.add(
+                '$acceptedState chapter(s) with read/bookmark/progress had no match on the target; left behind as confirmed.',
+              );
+            }
             if (unmatchedState > 0) {
               warnings.add(
                 '$unmatchedState chapter(s) with read/bookmark/progress had no match on the target (likely different chapter numbering); kept the source so that data is not lost.',

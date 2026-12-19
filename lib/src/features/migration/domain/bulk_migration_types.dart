@@ -6,6 +6,7 @@
 
 library;
 
+import 'chapter_matcher.dart';
 import 'concurrency.dart';
 import 'migration_models.dart';
 
@@ -14,6 +15,9 @@ typedef BulkMatcher = Future<MatchOutcome> Function(
 
 /// Flushes unsynced offline reads; true requires a clean, reachable source before removal.
 typedef DirtyGate = Future<bool> Function(int mangaId, CancelToken token);
+
+/// Unmatched chapters the user agreed to lose, valid for the target shown only.
+typedef UnmatchedConsent = ({int toMangaId, List<int> chapterIds});
 
 enum BulkEntryPhase {
   queued,
@@ -129,7 +133,10 @@ class BulkMigrationEntry {
   /// Set when the origin chapter list cannot be loaded; blocks migrate, never copy.
   String? fromChaptersError;
 
-  int toUnmatchedState = 0;
+  /// Source chapters whose progress has no match on the target.
+  List<ChapterState> unmatchedChapters = const [];
+
+  int get toUnmatchedState => unmatchedChapters.length;
 
   bool get isSelfTarget {
     final toId = toMangaId;
@@ -142,6 +149,15 @@ class BulkMigrationEntry {
 
   /// Copy keeps the source, so only migrate is blocked.
   bool get blocksMigrate => blockKind != null;
+
+  /// Only unmatched progress may be given up; every other block is final.
+  bool get canMigrateAnyway => blockKind == MigrationBlockKind.unmatchedState;
+
+  bool blocksMigrateWith(List<int> acceptedUnmatchedChapterIds) {
+    if (!canMigrateAnyway) return blocksMigrate;
+    final accepted = acceptedUnmatchedChapterIds.toSet();
+    return unmatchedChapters.any((c) => !accepted.contains(c.id));
+  }
 
   MigrationBlockKind? get blockKind {
     if (isSelfTarget) return MigrationBlockKind.selfTarget;
