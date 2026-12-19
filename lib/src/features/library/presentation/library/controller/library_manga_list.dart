@@ -121,9 +121,10 @@ Future<List<MangaDto>?> libraryMangaList(Ref ref) async {
   // Offline-first reads may never need the server, so they request lazily.
   Future<LibraryAnswer>? sent;
   final replacement = ref.watch(libraryReplacementProvider);
-  final replaced = replacement.take();
   final replacementAnswer = replacement.refresh.takeSettled();
-  if (replaced != null && !offlineFirst) {
+  if (offlineFirst) replacement.discard();
+  final replaced = replacement.take(answered: replacementAnswer != null);
+  if (replaced != null) {
     // Any answer already received predates the migration.
     launchCache?.mangas
       ?..takeSettled()
@@ -133,7 +134,7 @@ Future<List<MangaDto>?> libraryMangaList(Ref ref) async {
     pending.ignore();
     replacement.refresh.rebuildWhenSettled(ref, pending);
     // Only server answers may reach the offline mirror and the saved copy.
-    return replacement.shown = replaced;
+    return replaced;
   }
   if (!offlineFirst) sent = replacementAnswer;
   if (sent == null && launchCache != null && !offlineFirst) {
@@ -200,7 +201,7 @@ Future<List<MangaDto>?> libraryMangaList(Ref ref) async {
   if (fromServer && list != null && launchCache != null) {
     unawaited(launchCache.writeMangas(list));
   }
-  if (list != null) replacement.shown = list;
+  if (list != null) replacement.settle(list);
   return list;
 }
 

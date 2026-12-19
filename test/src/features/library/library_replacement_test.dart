@@ -16,6 +16,7 @@ import 'package:tsumiru/src/features/library/data/default_category.dart';
 import 'package:tsumiru/src/features/library/data/launch_cache/library_cache_store.dart';
 import 'package:tsumiru/src/features/library/data/launch_cache/library_launch_cache.dart';
 import 'package:tsumiru/src/features/library/data/library_replacement.dart';
+import 'package:tsumiru/src/features/library/presentation/library/controller/library_controller.dart';
 import 'package:tsumiru/src/features/library/presentation/library/controller/library_manga_list.dart';
 import 'package:tsumiru/src/features/manga_book/data/manga_book/manga_book_repository.dart';
 import 'package:tsumiru/src/features/manga_book/domain/manga/graphql/__generated__/fragment.graphql.dart';
@@ -129,7 +130,7 @@ void main() {
           target: target,
           sourceRemoved: sourceRemoved,
         );
-      return _ids(replacement.take());
+      return _ids(replacement.take(answered: false));
     }
 
     test('a migrated series takes the place of its source', () {
@@ -155,7 +156,7 @@ void main() {
       expect(after(7, _manga(9), sourceRemoved: true), [1, 2, 3, 9]);
     });
 
-    test('nothing is kept without a library, and a list is taken once', () {
+    test('a correction repeats until an answer settles it', () {
       final replacement = LibraryReplacement();
       void add() => replacement.add(
         fromId: 1,
@@ -163,12 +164,31 @@ void main() {
         sourceRemoved: true,
       );
       add();
-      expect(replacement.take(), isNull);
+      expect(replacement.take(answered: false), isNull, reason: 'no library');
       replacement.shown = library;
-      expect(replacement.take(), isNull);
+      expect(replacement.take(answered: false), isNull);
       add();
-      expect(_ids(replacement.take()), [9, 2, 3]);
-      expect(replacement.take(), isNull);
+      expect(_ids(replacement.take(answered: false)), [9, 2, 3]);
+      expect(_ids(replacement.take(answered: false)), [9, 2, 3]);
+      expect(replacement.take(answered: true), isNull);
+      replacement.settle(library);
+      expect(replacement.take(answered: false), isNull);
+    });
+
+    test('an answer never hides a migration made after it', () {
+      final replacement = LibraryReplacement()
+        ..shown = library
+        ..add(fromId: 1, target: _manga(9), sourceRemoved: true);
+      expect(_ids(replacement.take(answered: true)), [9, 2, 3]);
+    });
+
+    test('discarding drops the correction', () {
+      final replacement = LibraryReplacement()
+        ..shown = library
+        ..add(fromId: 1, target: _manga(9), sourceRemoved: true);
+      replacement.take(answered: false);
+      replacement.discard();
+      expect(replacement.take(answered: false), isNull);
     });
 
     test('replacements apply in order', () {
@@ -176,7 +196,7 @@ void main() {
         ..shown = library
         ..add(fromId: 1, target: _manga(8), sourceRemoved: true)
         ..add(fromId: 8, target: _manga(9), sourceRemoved: true);
-      expect(_ids(replacement.take()), [9, 2, 3]);
+      expect(_ids(replacement.take(answered: false)), [9, 2, 3]);
     });
   });
 
@@ -185,6 +205,7 @@ void main() {
       late _Repository repository;
       late _Store store;
       late ProviderContainer container;
+      late ProviderSubscription<Object?> libraryListener;
 
       setUp(() async {
         SharedPreferences.setMockInitialValues({
@@ -211,7 +232,10 @@ void main() {
           ],
         );
         addTearDown(container.dispose);
-        container.listen(libraryMangaListProvider, (_, _) {});
+        libraryListener = container.listen(
+          libraryMangaListProvider,
+          (_, _) {},
+        );
         await _until(() => repository.answers.length == 1);
         repository.answers[0].complete([_manga(1), _manga(2), _manga(3)]);
         await _until(
@@ -264,7 +288,7 @@ void main() {
         await runner.onMigrated!(2, 9, sourceRemoved: true);
         expect(repository.answers, hasLength(1));
         expect(
-          _ids(container.read(libraryReplacementProvider).take()),
+          _ids(container.read(libraryReplacementProvider).take(answered: false)),
           [1, 9, 3],
         );
       });
@@ -323,11 +347,112 @@ void main() {
         expect(_ids(state().value), [8, 2, 3]);
       });
 
+      group('in the grid', () {
+        final grid = categoryMangaListWithQueryAndFilterProvider(categoryId: 4);
+        late ProviderSubscription<AsyncValue<List<MangaDto>?>> listener;
+        late List<List<int>?> shown;
+        // Null stands for a loading state without a list.
+        List<int>? visible() => _ids(listener.read().value)?..sort();
+
+        setUp(() async {
+          shown = [];
+          listener = container.listen(
+            grid,
+            (_, next) => shown.add(_ids(next.value)?..sort()),
+          );
+          await _until(() => visible()?.length == 3);
+          shown.clear();
+        });
+
+        Future<void> pause([int milliseconds = 50]) =>
+            Future<void>.delayed(Duration(milliseconds: milliseconds));
+
+        Future<void> refreshTwiceHidden() async {
+          listener.pause();
+          migrate(1, 8);
+          container.invalidate(libraryMangaListProvider);
+          await pause();
+          container.invalidate(libraryMangaListProvider);
+          await pause();
+        }
+
+        test('two refreshes in a row still show the new series', () async {
+          await refreshTwiceHidden();
+          expect(repository.answers, hasLength(3));
+          listener.resume();
+          await pause();
+          expect(visible(), [2, 3, 8], reason: 'no answer arrived yet');
+
+          repository.answers[1].complete([_manga(1), _manga(2)]);
+          await pause();
+          expect(visible(), [2, 3, 8], reason: 'a superseded answer');
+          repository.answers[2].complete([_manga(2), _manga(3), _manga(9)]);
+          await _until(() => visible()?.last == 9);
+          expect(shown, isNot(contains(null)));
+          expect(repository.answers, hasLength(3));
+
+          // The wait is over: a refresh no longer repeats the correction.
+          container.invalidate(libraryMangaListProvider);
+          await pause();
+          expect(state().isLoading, isTrue);
+          expect(visible(), [2, 3, 9]);
+        });
+
+        test('an answer that aged while hidden is asked again', () async {
+          final root = libraryListener..pause();
+          await refreshTwiceHidden();
+          for (final answer in repository.answers.skip(1)) {
+            answer.complete([_manga(2), _manga(3), _manga(8)]);
+          }
+          await pause(2200);
+          final before = repository.answers.length;
+          root.resume();
+          listener.resume();
+          await pause();
+          expect(visible(), [2, 3, 8]);
+          expect(repository.answers.length, lessThanOrEqualTo(before + 1));
+          for (final answer in repository.answers.skip(1)) {
+            if (!answer.isCompleted) {
+              answer.complete([_manga(2), _manga(3), _manga(9)]);
+            }
+          }
+          await pause();
+          expect(state().isLoading, isFalse);
+          expect(shown, isNot(contains(null)));
+          expect(visible(), isNot(contains(1)));
+        });
+
+        test('a refresh during the wait keeps the new series', () async {
+          migrate(1, 8);
+          container.invalidate(libraryMangaListProvider);
+          await _until(() => visible()?.last == 8);
+          container.invalidate(libraryMangaListProvider);
+          await pause();
+          expect(visible(), [2, 3, 8]);
+          expect(state().isLoading, isFalse);
+          repository.answers[2].complete([_manga(2), _manga(9)]);
+          await _until(() => visible()?.last == 9);
+          expect(shown, isNot(contains(null)));
+          expect(repository.answers, hasLength(3));
+        });
+
+        test('a server failure is not asked again', () async {
+          await refreshTwiceHidden();
+          listener.resume();
+          repository.answers[2].completeError(StateError('server error'));
+          await _until(() => state().hasError);
+          await pause(200);
+          expect(_ids(state().value), [8, 2, 3]);
+          expect(visible(), [2, 3, 8]);
+          expect(repository.answers, hasLength(3));
+        });
+      });
+
       test('is dropped while viewing offline', () async {
         migrate(1, 8);
         container.read(viewOfflineNowProvider.notifier).set(true);
         await _until(() => repository.answers.length == 2);
-        expect(container.read(libraryReplacementProvider).take(), isNull);
+        expect(container.read(libraryReplacementProvider).take(answered: false), isNull);
         repository.answers[1].complete([_manga(2)]);
         await _until(() => _ids(state().value)?.length == 1);
         expect(_ids(state().value), [2]);

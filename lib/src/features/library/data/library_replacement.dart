@@ -25,6 +25,7 @@ typedef _Replacement = ({int fromId, MangaDto target, bool sourceRemoved});
 class LibraryReplacement {
   final refresh = LaunchRefresh<LibraryAnswer>();
   final _pending = <_Replacement>[];
+  bool _awaitingAnswer = false;
 
   /// The last library returned. Replacements apply to it only when taken, so a
   /// newer answer received meanwhile is never undone.
@@ -40,13 +41,32 @@ class LibraryReplacement {
     sourceRemoved: sourceRemoved,
   ));
 
-  /// The corrected library, or null when there is nothing to correct.
-  List<MangaDto>? take() {
+  /// The library to show while the server is asked, or null to build normally.
+  ///
+  /// Repeats the corrected library until an answer sent after the correction
+  /// arrives ([answered]): leaving a migration refreshes more than once, and
+  /// lists hidden meanwhile only see the last refresh.
+  List<MangaDto>? take({required bool answered}) {
+    final library = shown;
     final pending = [..._pending];
     _pending.clear();
-    final library = shown;
-    if (pending.isEmpty || library == null) return null;
-    return pending.fold<List<MangaDto>>(library, _replace);
+    if (library == null) return null;
+    if (pending.isNotEmpty) {
+      _awaitingAnswer = true;
+      return shown = pending.fold<List<MangaDto>>(library, _replace);
+    }
+    return _awaitingAnswer && !answered ? library : null;
+  }
+
+  /// [library] now includes every migration shown so far.
+  void settle(List<MangaDto> library) {
+    shown = library;
+    _awaitingAnswer = false;
+  }
+
+  void discard() {
+    _pending.clear();
+    _awaitingAnswer = false;
   }
 }
 
