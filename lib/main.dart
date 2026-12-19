@@ -38,6 +38,8 @@ import 'src/features/auth/data/basic_auth_migration.dart';
 import 'src/features/auth/data/custom_headers_store.dart';
 import 'src/features/auth/data/secure_credentials_provider.dart';
 import 'src/features/library/data/badge_preference_migration.dart';
+import 'src/features/library/data/launch_cache/library_cache_store.dart';
+import 'src/features/library/data/launch_cache/library_launch_cache.dart';
 import 'src/features/notifications/data/background/notification_background_entry.dart';
 import 'src/features/offline/data/account_storage_recovery_state.dart';
 import 'src/features/offline/data/background/background_download_controller_shim.dart';
@@ -86,6 +88,9 @@ import 'src/widgets/cover_cache/cover_cache.dart';
 String? _crashLogPath;
 
 bool _appRendered = false;
+
+// Shared by successive session containers so their writes stay ordered.
+final _libraryCacheStore = createLibraryCacheStore();
 
 // Android sends memory-pressure signals on backgrounding; retain a working set of covers.
 class _TsumiruWidgetsBinding extends WidgetsFlutterBinding {
@@ -546,6 +551,7 @@ ProviderContainer _createSessionContainer(
     hostedWebProbeResultProvider.overrideWith(
       () => HostedWebProbeResult(hostedProbeResult),
     ),
+    libraryCacheStoreProvider.overrideWithValue(_libraryCacheStore),
     if (coverCache != null)
       coverCacheManagerProvider.overrideWithValue(coverCache),
     authSessionTransitionProvider.overrideWith(

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../constants/enum.dart';
@@ -8,6 +10,7 @@ import '../../account/domain/account_access.dart';
 import '../../offline/data/offline_repository.dart';
 import '../../offline/data/server_reachability.dart';
 import 'category_repository.dart';
+import 'launch_cache/library_launch_cache.dart';
 
 const int kAllCategoryId = -1;
 
@@ -25,19 +28,46 @@ final defaultCategoryIdProvider = FutureProvider<int?>((ref) async {
     accountAccessProvider.selectAsync((access) => access.capability),
   );
   final repository = ref.watch(categoryRepositoryProvider);
-  final capability = await capabilityFuture.catchError(
-    (Object error, StackTrace stack) {
-      if (serverUnreachable || isConnectionError(error)) {
-        return AccountCapability.unknown;
-      }
-      Error.throwWithStackTrace(error, stack);
-    },
-  );
-  return switch (capability) {
-    AccountCapability.unsupported => 0,
-    AccountCapability.supported => repository.getDefaultCategoryId(),
-    _ => null,
-  };
+  // Unawaited when this rebuild already has its answer.
+  capabilityFuture.ignore();
+  final launchCache = ref.watch(libraryLaunchCacheProvider);
+  Future<int?> lookUp() async {
+    final capability = await capabilityFuture.catchError(
+      (Object error, StackTrace stack) {
+        if (serverUnreachable || isConnectionError(error)) {
+          return AccountCapability.unknown;
+        }
+        Error.throwWithStackTrace(error, stack);
+      },
+    );
+    return switch (capability) {
+      AccountCapability.unsupported => 0,
+      AccountCapability.supported => await repository.getDefaultCategoryId(),
+      _ => null,
+    };
+  }
+
+  final refresh = offline ? null : launchCache?.defaultCategoryId;
+  final settled = refresh?.takeSettled();
+  final request = settled ?? lookUp();
+  if (launchCache != null &&
+      refresh != null &&
+      settled == null &&
+      !refresh.answered) {
+    // Errors still reach the await below, or the rebuild.
+    request.ignore();
+    final cached = await launchCache.readDefaultCategoryId();
+    if (cached != null) {
+      refresh.rebuildWhenSettled(ref, request);
+      return cached;
+    }
+    refresh.markAnswered();
+  }
+  final id = await request;
+  if (id != null && launchCache != null) {
+    unawaited(launchCache.writeDefaultCategoryId(id));
+  }
+  return id;
 });
 
 final settledDefaultCategoryIdProvider = Provider<int?>((ref) {

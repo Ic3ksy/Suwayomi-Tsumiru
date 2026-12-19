@@ -23,6 +23,7 @@ import '../../../../../widgets/manga_cover/providers/manga_cover_providers.dart'
 import '../../../../auth/data/auth_credentials_store.dart';
 import '../../../../manga_book/domain/manga/manga_model.dart';
 import '../../../data/category_repository.dart';
+import '../../../data/launch_cache/library_launch_cache.dart';
 
 part 'library_manga_list.g.dart';
 
@@ -43,7 +44,7 @@ Future<List<MangaDto>?> libraryMangaList(Ref ref) async {
   final coverWarmer = ref.read(offlineCoverWarmerProvider.notifier);
   final postWork = ref.read(libraryPostWorkQueueProvider);
   // Capture generation before fetching to order this response against progress push acknowledgements.
-  final fetchGen =
+  var fetchGen =
       ref.read(offlineRuntimeStorageProvider)?.db.syncGeneration ?? 0;
   // Never mirror catalog echoes: that reapplies unread corrections and loses timestamp/chapter details.
   var fromServer = false;
@@ -107,15 +108,45 @@ Future<List<MangaDto>?> libraryMangaList(Ref ref) async {
   });
   final offlineFirst =
       ref.watch(viewOfflineNowProvider) || ref.watch(serverUnreachableProvider);
+  final launchCache = ref.watch(libraryLaunchCacheProvider);
   final fetchWatch = Stopwatch()..start();
+  final requestGen = fetchGen;
+  Future<LibraryAnswer> request() async => (
+    syncGeneration: requestGen,
+    mangas: await categoryRepository.getAllLibraryMangas(
+      withFirstUnread: withFirstUnread,
+    ),
+  );
+  // Offline-first reads may never need the server, so they request lazily.
+  Future<LibraryAnswer>? sent;
+  if (launchCache != null && !offlineFirst) {
+    final refresh = launchCache.mangas;
+    sent = refresh.takeSettled();
+    if (sent == null && !refresh.answered) {
+      final pending = sent = request();
+      // Errors still reach the fetch below, or the rebuild.
+      pending.ignore();
+      final cached = await launchCache.readMangas();
+      if (!current()) return null;
+      if (cached != null) {
+        refresh.rebuildWhenSettled(ref, pending);
+        recordDiagnostic(
+          '[${DateTime.now().toIso8601String()}] library-list: '
+          'source=launch-cache manga=${cached.length} '
+          'ms=${fetchWatch.elapsedMilliseconds}\n',
+        );
+        return cached;
+      }
+      refresh.markAnswered();
+    }
+  }
   try {
     list = await libraryWithOfflineFallback(
       fetch: () async {
-        final r = await categoryRepository.getAllLibraryMangas(
-          withFirstUnread: withFirstUnread,
-        );
+        final answer = await (sent ?? request());
+        fetchGen = answer.syncGeneration;
         fromServer = true;
-        return r;
+        return answer.mangas;
       },
       db: offlineDb,
       offlineEnabled: offlineDb != null,
@@ -149,6 +180,9 @@ Future<List<MangaDto>?> libraryMangaList(Ref ref) async {
     'offlineFirst=$offlineFirst ms=${fetchWatch.elapsedMilliseconds}\n',
   );
   startPostWork();
+  if (fromServer && list != null && launchCache != null) {
+    unawaited(launchCache.writeMangas(list));
+  }
   return list;
 }
 

@@ -17,6 +17,7 @@ import '../../../../widgets/desktop/desktop_top_bar.dart';
 import '../../../../widgets/shell/detail_navigation_shell_screen.dart';
 import '../../../history/presentation/history_controller.dart';
 import '../../../library/data/category_repository.dart';
+import '../../../library/data/launch_cache/library_launch_cache.dart';
 import '../../../library/presentation/library/controller/library_manga_list.dart';
 import '../../../manga_book/data/manga_book/manga_book_repository.dart';
 import '../../../manga_book/domain/manga/manga_model.dart';
@@ -54,7 +55,12 @@ class AdvancedScreen extends ConsumerWidget {
                       child: ListTile(
                         title: Text(context.l10n.clearCache),
                         onTap: () async {
-                          // GraphQL uses an in-memory cache; only images need clearing on disk.
+                          try {
+                            await ref.read(libraryCacheStoreProvider)?.clear();
+                          } catch (_) {
+                            // Images must still be cleared.
+                          }
+                          if (!context.mounted) return;
                           await ref
                               .read(serverPageCacheManagerProvider)
                               .emptyCache();

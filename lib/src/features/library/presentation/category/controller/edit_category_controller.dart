@@ -15,6 +15,7 @@ import '../../../../../utils/extensions/custom_extensions.dart';
 import '../../../../../utils/network/graphql_errors.dart';
 import '../../../data/category_repository.dart';
 import '../../../data/default_category.dart';
+import '../../../data/launch_cache/library_launch_cache.dart';
 import '../../../domain/category/category_model.dart';
 import '../../library/controller/category_library_options.dart';
 import '../../library/controller/library_controller.dart';
@@ -54,9 +55,28 @@ class CategoryController extends _$CategoryController {
     // The list does not depend on the default id (only the offline fallback
     // does), so request it alongside that lookup's round trips. Offline-first
     // reads may never fetch, so they keep requesting lazily.
-    final eagerFetch = viewOffline ? null : categoryRepository.getCategoryList();
+    final launchCache = ref.watch(libraryLaunchCacheProvider);
+    final refresh = viewOffline ? null : launchCache?.categories;
+    final settled = refresh?.takeSettled();
+    final eagerFetch = viewOffline
+        ? null
+        : settled ?? categoryRepository.getCategoryList();
     // Errors still reach fetch(); this only stops an unused failure surfacing as uncaught.
     eagerFetch?.ignore();
+    if (launchCache != null &&
+        refresh != null &&
+        eagerFetch != null &&
+        settled == null &&
+        !refresh.answered) {
+      // Returning the cached list leaves this lookup unawaited.
+      defaultIdFuture.ignore();
+      final cached = await launchCache.readCategories();
+      if (cached != null) {
+        refresh.rebuildWhenSettled(ref, eagerFetch);
+        return cached;
+      }
+      refresh.markAnswered();
+    }
     defaultId = await defaultIdFuture.catchError((Object _) => null);
     result = await categoriesWithOfflineFallback(
       fetch: () => eagerFetch ?? categoryRepository.getCategoryList(),
@@ -67,6 +87,9 @@ class CategoryController extends _$CategoryController {
       onCatalogServe: () => servedFromCatalog = true,
     );
     mirrorCategories();
+    if (!servedFromCatalog && result != null && launchCache != null) {
+      unawaited(launchCache.writeCategories(result));
+    }
     return result;
   }
 
