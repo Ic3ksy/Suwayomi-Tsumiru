@@ -16,6 +16,7 @@ import 'package:tsumiru/src/features/library/data/default_category.dart';
 import 'package:tsumiru/src/features/library/data/launch_cache/library_cache_store.dart';
 import 'package:tsumiru/src/features/library/data/launch_cache/library_launch_cache.dart';
 import 'package:tsumiru/src/features/library/data/library_replacement.dart';
+import 'package:tsumiru/src/features/library/presentation/library/controller/library_additions.dart';
 import 'package:tsumiru/src/features/library/presentation/library/controller/library_controller.dart';
 import 'package:tsumiru/src/features/library/presentation/library/controller/library_manga_list.dart';
 import 'package:tsumiru/src/features/manga_book/data/manga_book/manga_book_repository.dart';
@@ -25,6 +26,7 @@ import 'package:tsumiru/src/features/migration/controller/bulk_migration_provide
 import 'package:tsumiru/src/features/migration/domain/migration_models.dart';
 import 'package:tsumiru/src/features/offline/data/background/catchup_work_spec.dart';
 import 'package:tsumiru/src/features/offline/data/offline_cover_warmer.dart';
+import 'package:tsumiru/src/features/offline/data/offline_download_providers.dart';
 import 'package:tsumiru/src/features/offline/data/offline_repository.dart';
 import 'package:tsumiru/src/features/offline/data/offline_server_identity_repository.dart';
 import 'package:tsumiru/src/features/offline/data/server_reachability.dart';
@@ -104,8 +106,26 @@ Future<void> _until(bool Function() done) async {
 }
 
 class _Mangas implements MangaBookRepository {
+  final reads = <int>[];
+  final removed = <int>[];
+  Object? readError;
+  Object? removeError;
+  Completer<void>? holdReads;
+
   @override
-  Future<MangaDto?> getManga({required int mangaId}) async => _manga(mangaId);
+  Future<MangaDto?> getManga({required int mangaId}) async {
+    reads.add(mangaId);
+    await holdReads?.future;
+    if (readError case final error?) throw error;
+    return _manga(mangaId);
+  }
+
+  @override
+  Future<void> removeMangaFromLibrary(int mangaId) async {
+    if (removeError case final error?) throw error;
+    removed.add(mangaId);
+  }
+
   @override
   dynamic noSuchMethod(Invocation invocation) =>
       throw UnimplementedError('${invocation.memberName}');
@@ -191,6 +211,36 @@ void main() {
       expect(replacement.take(answered: false), isNull);
     });
 
+    test('an added series joins the end, or updates in place', () {
+      final replacement = LibraryReplacement()
+        ..shown = library
+        ..put(_manga(9))
+        ..put(_manga(2).copyWith(title: 'New'));
+      final shown = replacement.take(answered: false)!;
+      expect(_ids(shown), [1, 2, 3, 9]);
+      expect(shown[1].title, 'New');
+    });
+
+    test('a removed series leaves, whatever came before', () {
+      final replacement = LibraryReplacement()
+        ..shown = library
+        ..remove(2)
+        ..remove(7)
+        ..add(fromId: 1, target: _manga(8), sourceRemoved: true)
+        ..remove(8);
+      expect(_ids(replacement.take(answered: false)), [3]);
+    });
+
+    test('adding and removing the same series keeps the last action', () {
+      final replacement = LibraryReplacement()
+        ..shown = library
+        ..put(_manga(9))
+        ..remove(9)
+        ..remove(3)
+        ..put(_manga(3));
+      expect(_ids(replacement.take(answered: false)), [1, 2, 3]);
+    });
+
     test('replacements apply in order', () {
       final replacement = LibraryReplacement()
         ..shown = library
@@ -203,8 +253,10 @@ void main() {
   for (final withCache in [true, false]) {
     group('library after a migration, launch cache: $withCache', () {
       late _Repository repository;
+      late _Mangas mangas;
       late _Store store;
       late ProviderContainer container;
+      late ProviderContainer Function() open;
       late ProviderSubscription<Object?> libraryListener;
 
       setUp(() async {
@@ -214,16 +266,18 @@ void main() {
         final prefs = await SharedPreferences.getInstance();
         repository = _Repository();
         store = _Store();
-        container = ProviderContainer(
+        mangas = _Mangas();
+        open = () => ProviderContainer(
           retry: (_, _) => null,
           overrides: [
             sharedPreferencesProvider.overrideWithValue(prefs),
             authCredentialsStoreProvider.overrideWith(_Session.new),
             categoryRepositoryProvider.overrideWithValue(repository),
-            mangaBookRepositoryProvider.overrideWithValue(_Mangas()),
+            mangaBookRepositoryProvider.overrideWithValue(mangas),
             serverInstanceIdProvider.overrideWith((ref) async => 'server'),
             defaultCategoryIdProvider.overrideWith((ref) async => 0),
             offlineReadDatabaseProvider.overrideWithValue(null),
+            offlineActiveProvider.overrideWithValue(false),
             offlineSyncProvider.overrideWithValue(null),
             offlineCoverWarmerProvider.overrideWith(_Covers.new),
             libraryCacheStoreProvider.overrideWithValue(
@@ -231,6 +285,7 @@ void main() {
             ),
           ],
         );
+        container = open();
         addTearDown(container.dispose);
         libraryListener = container.listen(
           libraryMangaListProvider,
@@ -345,6 +400,190 @@ void main() {
         repository.answers[1].completeError(StateError('server error'));
         await _until(() => state().hasError);
         expect(_ids(state().value), [8, 2, 3]);
+      });
+
+      test('a removed series leaves at once and stays away', () async {
+        final saved = store.files['mangas'];
+        // An answer from before the removal is still on its way.
+        container.invalidate(libraryMangaListProvider);
+        await _until(() => repository.answers.length == 2);
+
+        await removeMangaFromLibraryAndPurge(container, 2);
+        await _until(() => _ids(state().value)?.length == 2);
+        expect(_ids(state().value), [1, 3]);
+        expect(mangas.removed, [2]);
+
+        repository.answers[1].complete([_manga(1), _manga(2), _manga(3)]);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(_ids(state().value), [1, 3]);
+        expect(store.files['mangas'], saved, reason: 'only answers are saved');
+
+        repository.answers[2].complete([_manga(1), _manga(3), _manga(4)]);
+        await _until(() => _ids(state().value)?.last == 4);
+        expect(repository.answers, hasLength(3));
+      });
+
+      test('several removals in a row all leave', () async {
+        await removeMangaFromLibraryAndPurge(container, 1);
+        await removeMangaFromLibraryAndPurge(container, 3);
+        container.invalidate(libraryMangaListProvider);
+        await _until(() => _ids(state().value)?.length == 1);
+        expect(_ids(state().value), [2]);
+      });
+
+      test('an older answer settling first brings nothing back', () async {
+        final saved = store.files['mangas'];
+        final shown = <List<int>?>[];
+        await removeMangaFromLibraryAndPurge(container, 2);
+        await _until(() => repository.answers.length == 2);
+        await removeMangaFromLibraryAndPurge(container, 3);
+        await _until(() => _ids(state().value)?.length == 1);
+        expect(repository.answers, hasLength(3));
+        container.listen(
+          libraryMangaListProvider,
+          (_, next) => shown.add(_ids(next.value)),
+        );
+
+        repository.answers[1].complete([_manga(1), _manga(3)]);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(_ids(state().value), [1]);
+        expect(store.files['mangas'], saved);
+
+        repository.answers[2].complete([_manga(1), _manga(4)]);
+        await _until(() => _ids(state().value)?.last == 4);
+        expect(shown.where((ids) => ids!.contains(3)), isEmpty);
+        expect(repository.answers, hasLength(3));
+        if (withCache) {
+          await _until(() => store.files['mangas'] != saved);
+          expect(
+            _ids(
+              await container.read(libraryLaunchCacheProvider)!.readMangas(),
+            ),
+            [1, 4],
+          );
+        }
+      });
+
+      if (withCache) {
+        for (final launchFirst in [true, false]) {
+          test('a launch answer settling ${launchFirst ? 'before' : 'after'} '
+              'the one of a removal brings nothing back', () async {
+            container.dispose();
+            container = open();
+            addTearDown(container.dispose);
+            final shown = <List<int>?>[];
+            container.listen(libraryMangaListProvider, (_, _) {});
+            await _until(() => _ids(state().value)?.length == 3);
+            expect(repository.answers, hasLength(2), reason: 'still asked');
+
+            await removeMangaFromLibraryAndPurge(container, 2);
+            await _until(() => _ids(state().value)?.length == 2);
+            expect(repository.answers, hasLength(3));
+            container.listen(
+              libraryMangaListProvider,
+              (_, next) => shown.add(_ids(next.value)),
+            );
+            final launch = [_manga(1), _manga(2), _manga(3)];
+            final current = [_manga(1), _manga(3), _manga(4)];
+            repository.answers[launchFirst ? 1 : 2].complete(
+              launchFirst ? launch : current,
+            );
+            await Future<void>.delayed(const Duration(milliseconds: 100));
+            repository.answers[launchFirst ? 2 : 1].complete(
+              launchFirst ? current : launch,
+            );
+            await _until(() => _ids(state().value)?.last == 4);
+            await Future<void>.delayed(const Duration(milliseconds: 100));
+            expect(_ids(state().value), [1, 3, 4]);
+            expect(shown.where((ids) => ids!.contains(2)), isEmpty);
+            expect(repository.answers, hasLength(3));
+            expect(
+              _ids(
+                await container.read(libraryLaunchCacheProvider)!.readMangas(),
+              ),
+              [1, 3, 4],
+            );
+          });
+        }
+      }
+
+      test('adding never fails, even once the app closed', () async {
+        mangas.holdReads = Completer();
+        final adding = refreshLibraryAfterAdding(container, [9]);
+        await _until(() => mangas.reads.isNotEmpty);
+        container.dispose();
+        mangas.holdReads!.complete();
+        await expectLater(adding, completes);
+      });
+
+      test('a removal the server refuses changes nothing', () async {
+        mangas.removeError = StateError('refused');
+        await expectLater(
+          removeMangaFromLibraryAndPurge(container, 2),
+          throwsStateError,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(_ids(state().value), [1, 2, 3]);
+        expect(repository.answers, hasLength(1));
+      });
+
+      test('an added series shows before the server answers', () async {
+        await refreshLibraryAfterAdding(container, [8, 9]);
+        await _until(() => _ids(state().value)?.length == 5);
+        expect(_ids(state().value), [1, 2, 3, 8, 9]);
+        expect(repository.answers, hasLength(2));
+      });
+
+      test('an added series that cannot be read waits for the server', () async {
+        mangas.readError = StateError('unreadable');
+        await refreshLibraryAfterAdding(container, [9]);
+        await _until(() => repository.answers.length == 2);
+        expect(_ids(state().value), [1, 2, 3]);
+        repository.answers[1].complete([_manga(1), _manga(9)]);
+        await _until(() => _ids(state().value)?.last == 9);
+      });
+
+      test('a large batch only refreshes', () async {
+        await refreshLibraryAfterAdding(container, [
+          for (var id = 10; id < 31; id++) id,
+        ]);
+        await _until(() => repository.answers.length == 2);
+        expect(mangas.reads, isEmpty);
+      });
+
+      test('a series removed while it is read does not come back', () async {
+        mangas.holdReads = Completer();
+        final adding = refreshLibraryAfterAdding(container, [9]);
+        await _until(() => mangas.reads.isNotEmpty);
+        await removeMangaFromLibraryAndPurge(container, 9);
+        mangas.holdReads!.complete();
+        await adding;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(_ids(state().value), [1, 2, 3]);
+      });
+
+      test('a change made while the library is closed is not kept', () async {
+        libraryListener.close();
+        await _until(() => !container.read(libraryMangaListProvider.exists));
+        await removeMangaFromLibraryAndPurge(container, 1);
+        await refreshLibraryAfterAdding(container, [9]);
+        expect(mangas.reads, isEmpty);
+        expect(
+          container.read(libraryReplacementProvider).take(answered: false),
+          isNull,
+        );
+      });
+
+      test('a session change drops a series read for the old one', () async {
+        mangas.holdReads = Completer();
+        final adding = refreshLibraryAfterAdding(container, [9]);
+        await _until(() => mangas.reads.isNotEmpty);
+        container.invalidate(libraryReplacementProvider);
+        final next = container.read(libraryReplacementProvider)
+          ..shown = [_manga(5)];
+        mangas.holdReads!.complete();
+        await adding;
+        expect(next.take(answered: false), isNull);
       });
 
       group('in the grid', () {

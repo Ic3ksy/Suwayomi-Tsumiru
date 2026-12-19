@@ -34,6 +34,9 @@ grouping entirely on the client. View state persists to SharedPreferences.
 1. `libraryMangaListProvider` — single `LibraryManga` GraphQL fetch returning ALL
    in-library manga with categories, track records, and offline metadata. In offline
    mode falls back to the locally persisted metadata cache (Task 0b).
+   Migrated, added and removed series show at once: `LibraryReplacement` corrects the
+   last list shown, which stays until an answer requested after the change arrives.
+   Only server answers reach the offline mirror and the launch cache.
 2. `categoryMangaListWithQueryAndFilterProvider(categoryId)` — partitions the full
    library list to the given category, then applies `applyMangaFilter` + `applyMangaSort`
    + text query. Used by `CategoryMangaList` in BY_DEFAULT mode.

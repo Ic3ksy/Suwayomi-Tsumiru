@@ -4,6 +4,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+import 'dart:async';
+
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
@@ -19,6 +21,7 @@ import '../../../../../utils/misc/toast/toast.dart';
 import '../../../../../utils/motion/reduce_motion.dart';
 import '../../../../../widgets/selection_action_bar.dart';
 import '../../../../library/domain/category/category_model.dart';
+import '../../../../library/presentation/library/controller/library_additions.dart';
 import '../../../../library/presentation/library/controller/library_controller.dart';
 import '../../../../library/presentation/library/controller/library_manga_list.dart';
 import '../../../../manga_book/data/manga_book/manga_book_repository.dart';
@@ -196,7 +199,8 @@ class SourceMangaDisplayView extends HookConsumerWidget {
                 ? m.copyWith(user: m.user.copyWith(inLibrary: true))
                 : m,
           );
-          container.invalidate(libraryMangaListProvider);
+          // The tiles already show the result; the rest need not wait.
+          unawaited(refreshLibraryAfterAdding(container, addedIds));
           return addedIds.length;
         }
 

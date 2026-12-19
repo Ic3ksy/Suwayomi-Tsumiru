@@ -125,7 +125,7 @@ Future<List<MangaDto>?> libraryMangaList(Ref ref) async {
   if (offlineFirst) replacement.discard();
   final replaced = replacement.take(answered: replacementAnswer != null);
   if (replaced != null) {
-    // Any answer already received predates the migration.
+    // Any answer already received predates the change.
     launchCache?.mangas
       ?..takeSettled()
       ..markAnswered();

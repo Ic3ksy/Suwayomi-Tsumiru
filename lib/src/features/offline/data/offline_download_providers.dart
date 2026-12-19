@@ -31,6 +31,7 @@ import '../../account/data/account_permission.dart';
 import '../../auth/data/auth_credentials_store.dart';
 import '../../auth/data/custom_headers_store.dart';
 import '../../library/data/category_repository.dart';
+import '../../library/data/library_replacement.dart';
 import '../../library/presentation/category/controller/edit_category_controller.dart';
 import '../../library/presentation/library/controller/category_library_options.dart';
 import '../../library/presentation/library/controller/library_manga_list.dart';
@@ -1251,6 +1252,9 @@ Future<void> _removeMangaFromLibraryAndPurgeOwned(
       .read(mangaBookRepositoryProvider)
       .removeMangaFromLibrary(mangaId);
   if (!current()) return;
+  if (container.read(libraryMangaListProvider.exists)) {
+    container.read(libraryReplacementProvider).remove(mangaId);
+  }
   container.invalidate(libraryMangaListProvider);
   container.invalidate(downloadStatusProvider);
   if (db == null) return;

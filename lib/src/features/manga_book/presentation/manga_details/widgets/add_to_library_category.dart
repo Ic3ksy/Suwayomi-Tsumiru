@@ -19,6 +19,7 @@ import '../../../../library/domain/category/category_model.dart';
 import '../../../../library/domain/duplicate_entry_mapper.dart';
 import '../../../../library/domain/duplicate_matcher.dart';
 import '../../../../library/presentation/category/controller/edit_category_controller.dart';
+import '../../../../library/presentation/library/controller/library_additions.dart';
 import '../../../../library/presentation/library/controller/library_controller.dart';
 import '../../../../library/presentation/library/controller/library_manga_list.dart';
 import '../../../../offline/data/server_reachability.dart';
@@ -165,7 +166,7 @@ Future<void> addMangaToLibraryWithCategory(
       await repo.addMangaToCategory(mangaId, id);
     }
   }
-  container.invalidate(libraryMangaListProvider);
+  await refreshLibraryAfterAdding(container, [mangaId]);
 }
 
 /// Allow adds on duplicate-check read failure; false means opened, migrated, or cancelled.

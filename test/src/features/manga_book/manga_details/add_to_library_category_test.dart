@@ -12,6 +12,7 @@ import 'package:tsumiru/src/features/browse_center/domain/source/graphql/__gener
 import 'package:tsumiru/src/features/browse_center/domain/source/source_model.dart';
 import 'package:tsumiru/src/features/browse_center/presentation/source_manga_list/controller/source_manga_controller.dart';
 import 'package:tsumiru/src/features/library/data/default_category.dart';
+import 'package:tsumiru/src/features/library/data/library_replacement.dart';
 import 'package:tsumiru/src/features/library/domain/category/category_model.dart';
 import 'package:tsumiru/src/features/library/domain/category/graphql/__generated__/fragment.graphql.dart';
 import 'package:tsumiru/src/features/library/presentation/category/controller/edit_category_controller.dart';
@@ -55,7 +56,19 @@ class _RecordingRepo extends MangaBookRepository {
 
   @override
   Future<void> addMangaToCategory(int mangaId, int categoryId) async {
+    if (categoryError case final error?) throw error;
     addedToCategory.add((mangaId, categoryId));
+  }
+
+  Object? categoryError;
+
+  /// Categories assigned when each series was read back.
+  final List<int> categoriesWhenRead = <int>[];
+
+  @override
+  Future<MangaDto?> getManga({required int mangaId}) async {
+    categoriesWhenRead.add(addedToCategory.length);
+    return _manga(mangaId);
   }
 }
 
@@ -103,11 +116,14 @@ ProviderContainer _container(
   _RecordingRepo repo,
   int defaultCategory, {
   String? sourceDefaultMeta,
+  LibraryReplacement? replacement,
 }) {
   final c = ProviderContainer(
     overrides: [
       defaultCategoryIdProvider.overrideWith((ref) async => 0),
       mangaBookRepositoryProvider.overrideWithValue(repo),
+      if (replacement != null)
+        libraryReplacementProvider.overrideWithValue(replacement),
       categoryControllerProvider.overrideWith(() => _FixedCategories()),
       libraryDefaultCategoryProvider.overrideWith(
         () => _FixedDefault(defaultCategory),
@@ -123,7 +139,11 @@ ProviderContainer _container(
   return c;
 }
 
-Widget _harness(ProviderContainer c, MangaDto manga) =>
+Widget _harness(
+  ProviderContainer c,
+  MangaDto manga, {
+  List<Object>? errors,
+}) =>
     UncontrolledProviderScope(
       container: c,
       child: MaterialApp(
@@ -133,8 +153,14 @@ Widget _harness(ProviderContainer c, MangaDto manga) =>
           builder: (context, ref, _) => Scaffold(
             body: Center(
               child: ElevatedButton(
-                onPressed: () =>
-                    addMangaToLibraryWithCategory(ref, context, manga),
+                onPressed: () async {
+                  try {
+                    await addMangaToLibraryWithCategory(ref, context, manga);
+                  } catch (e) {
+                    if (errors == null) rethrow;
+                    errors.add(e);
+                  }
+                },
                 child: const Text('add'),
               ),
             ),
@@ -160,6 +186,32 @@ void main() {
     expect(find.text('Set categories'), findsNothing);
     expect(repo.addedToLibrary, contains(76));
     expect(repo.addedToCategory, contains((76, 1)));
+  });
+
+  testWidgets('the library gets the series once its category is set', (
+    tester,
+  ) async {
+    final errors = <Object>[];
+    Future<(LibraryReplacement, _RecordingRepo)> add({Object? error}) async {
+      final repo = _RecordingRepo()..categoryError = error;
+      final replacement = LibraryReplacement()..shown = [_manga(1)];
+      final c = _container(repo, 1, replacement: replacement);
+      addTearDown(c.dispose);
+      c.listen(libraryMangaListProvider, (_, _) {});
+      await tester.pumpWidget(_harness(c, _manga(76), errors: errors));
+      await tester.tap(find.text('add'));
+      await tester.pumpAndSettle();
+      return (replacement, repo);
+    }
+
+    final (shown, repo) = await add();
+    expect(repo.categoriesWhenRead, [1]);
+    expect(shown.take(answered: false)?.map((m) => m.id), [1, 76]);
+
+    final (unchanged, failed) = await add(error: StateError('category'));
+    expect(errors, [isStateError]);
+    expect(failed.categoriesWhenRead, isEmpty);
+    expect(unchanged.take(answered: false), isNull);
   });
 
   testWidgets('source default overrides global default across modes', (
