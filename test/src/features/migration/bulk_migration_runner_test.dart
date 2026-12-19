@@ -121,6 +121,7 @@ BulkMigrationRunner makeRunner({
   Future<void> Function(CancelToken)? waitAuthReady,
   BulkMatcher? matcher,
   Future<void> Function(int)? onSourceRemoved,
+  Future<void> Function(int, int, {required bool sourceRemoved})? onMigrated,
   Future<List<ChapterState>?> Function(int)? loadTargetChapters,
   Future<List<ChapterState>?> Function(int)? loadSourceChapters,
 }) => BulkMigrationRunner(
@@ -139,6 +140,7 @@ BulkMigrationRunner makeRunner({
   isReauthNeeded: isReauthNeeded ?? () => false,
   waitAuthReady: waitAuthReady ?? (t) async {},
   onSourceRemoved: onSourceRemoved,
+  onMigrated: onMigrated,
 );
 
 void main() {
@@ -148,6 +150,78 @@ void main() {
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
     journal = MigrationJournal(await SharedPreferences.getInstance());
+  });
+
+  group('onMigrated', () {
+    Future<(List<(int, int, bool)>, BulkEntryPhase)> commit(
+      FakeMigrationRepository repo, {
+      required bool deleteSource,
+      bool fails = false,
+    }) async {
+      final calls = <(int, int, bool)>[];
+      late final BulkMigrationRunner runner;
+      runner = makeRunner(
+        repo: repo,
+        journal: journal,
+        entries: [entry(1, to: 2)],
+        loadTargetChapters: (_) async => const [
+          ChapterState(
+            id: 1,
+            chapterNumber: 1,
+            name: '1',
+            isRead: false,
+            isBookmarked: false,
+            lastPageRead: 0,
+          ),
+        ],
+        onMigrated: (from, to, {required sourceRemoved}) async {
+          expect(runner.entries.single.phase, isNot(BulkEntryPhase.done));
+          calls.add((from, to, sourceRemoved));
+          if (fails) throw StateError('hook failed');
+        },
+      );
+      await runner.commitOne(1, deleteSource: deleteSource);
+      return (calls, runner.entries.single.phase);
+    }
+
+    test('reports a migration and a copy before they are done', () async {
+      final migrated = await commit(
+        FakeMigrationRepository(),
+        deleteSource: true,
+      );
+      expect(migrated.$1, [(1, 2, true)]);
+      expect(migrated.$2, BulkEntryPhase.done);
+      final copied = await commit(
+        FakeMigrationRepository(),
+        deleteSource: false,
+      );
+      expect(copied.$1, [(1, 2, false)]);
+      expect(copied.$2, BulkEntryPhase.done);
+    });
+
+    test('is silent when the copy or the removal fails', () async {
+      for (final repo in [
+        FakeMigrationRepository(copyFailuresRemaining: {1: 1}),
+        FakeMigrationRepository(removeShouldFail: {1}),
+      ]) {
+        final result = await commit(repo, deleteSource: true);
+        expect(result.$1, isEmpty);
+        expect(result.$2, BulkEntryPhase.failed);
+      }
+    });
+
+    test('its failure does not fail the migration', () async {
+      for (final deleteSource in [true, false]) {
+        final result = await commit(
+          FakeMigrationRepository(),
+          deleteSource: deleteSource,
+          fails: true,
+        );
+        expect(result.$1, hasLength(1));
+        expect(result.$2, BulkEntryPhase.done);
+        expect(journal.entryFor(1), isNull);
+      }
+    });
   });
 
   test(

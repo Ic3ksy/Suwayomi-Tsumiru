@@ -39,6 +39,7 @@ class BulkMigrationRunner extends ChangeNotifier {
     required this.waitAuthReady,
     required List<BulkMigrationEntry> entries,
     this.onSourceRemoved,
+    this.onMigrated,
     this.deleteSourceDownloads,
     this.isSessionCurrent,
     this.loadTargetChapters,
@@ -73,6 +74,14 @@ class BulkMigrationRunner extends ChangeNotifier {
 
   /// Evicts device copies after source removal; failures do not fail migration.
   final Future<void> Function(int fromMangaId)? onSourceRemoved;
+
+  /// Runs once the server holds the result; failures do not fail migration.
+  final Future<void> Function(
+    int fromMangaId,
+    int toMangaId, {
+    required bool sourceRemoved,
+  })?
+  onMigrated;
 
   final Future<void> Function(int fromMangaId, MigrationOption options)?
   deleteSourceDownloads;
@@ -493,6 +502,7 @@ class BulkMigrationRunner extends ChangeNotifier {
       _checkActive();
       if (!s.deleteSource || !copy.sourceInLibrary) {
         await journal.removeEntry(e.fromMangaId);
+        await _migrated(e.fromMangaId, toId, sourceRemoved: false);
         _set(e, BulkEntryPhase.done);
         return;
       }
@@ -524,6 +534,7 @@ class BulkMigrationRunner extends ChangeNotifier {
       _checkActive();
       await journal.removeEntry(e.fromMangaId);
       await _evict(e.fromMangaId);
+      await _migrated(e.fromMangaId, toId, sourceRemoved: true);
       _set(e, BulkEntryPhase.done);
     } on CancelledException {
       // Keep the last write-ahead state for recovery.
@@ -562,6 +573,21 @@ class BulkMigrationRunner extends ChangeNotifier {
     }
   }
 
+  Future<void> _migrated(
+    int fromMangaId,
+    int toMangaId, {
+    required bool sourceRemoved,
+  }) async {
+    try {
+      await onMigrated?.call(
+        fromMangaId,
+        toMangaId,
+        sourceRemoved: sourceRemoved,
+      );
+    } catch (_) {
+      // The library still refreshes from the server.
+    }
+  }
 
   void approve(int fromMangaId) {
     final e = _byId(fromMangaId);

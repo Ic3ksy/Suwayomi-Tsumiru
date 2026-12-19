@@ -16,6 +16,7 @@ import '../../../utils/mixin/state_provider_mixin.dart';
 import '../../auth/data/auth_credentials_store.dart';
 import '../../auth/data/auth_state.dart';
 import '../../browse_center/domain/source/source_model.dart';
+import '../../library/data/library_replacement.dart';
 import '../../library/presentation/library/controller/library_manga_list.dart';
 import '../../manga_book/data/downloads/downloads_repository.dart';
 import '../../manga_book/data/manga_book/manga_book_repository.dart';
@@ -453,6 +454,26 @@ BulkMigrationRunner buildBulkMigrationRunner({
       if (!current()) return;
       container.invalidate(downloadStatusProvider);
       await onSourceRemoved?.call(id);
+    },
+    // The refresh on leaving the migration shows this; refreshing here would
+    // refetch the whole library for every series of a batch.
+    onMigrated: (fromId, toId, {required sourceRemoved}) async {
+      if (!current() || !container.read(libraryMangaListProvider.exists)) return;
+      final target = await mangaRepo
+          .getManga(mangaId: toId)
+          .timeout(const Duration(seconds: 5));
+      if (target == null ||
+          !current() ||
+          !container.read(libraryMangaListProvider.exists)) {
+        return;
+      }
+      container
+          .read(libraryReplacementProvider)
+          .add(
+            fromId: fromId,
+            target: target,
+            sourceRemoved: sourceRemoved,
+          );
     },
     deleteSourceDownloads: hooks.deleteSourceDownloads,
     migrateLocalState: hooks.migrateLocalState,

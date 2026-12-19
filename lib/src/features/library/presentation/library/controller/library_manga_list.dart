@@ -24,6 +24,7 @@ import '../../../../auth/data/auth_credentials_store.dart';
 import '../../../../manga_book/domain/manga/manga_model.dart';
 import '../../../data/category_repository.dart';
 import '../../../data/launch_cache/library_launch_cache.dart';
+import '../../../data/library_replacement.dart';
 
 part 'library_manga_list.g.dart';
 
@@ -119,7 +120,23 @@ Future<List<MangaDto>?> libraryMangaList(Ref ref) async {
   );
   // Offline-first reads may never need the server, so they request lazily.
   Future<LibraryAnswer>? sent;
-  if (launchCache != null && !offlineFirst) {
+  final replacement = ref.watch(libraryReplacementProvider);
+  final replaced = replacement.take();
+  final replacementAnswer = replacement.refresh.takeSettled();
+  if (replaced != null && !offlineFirst) {
+    // Any answer already received predates the migration.
+    launchCache?.mangas
+      ?..takeSettled()
+      ..markAnswered();
+    final pending = request();
+    // Errors still reach the rebuild.
+    pending.ignore();
+    replacement.refresh.rebuildWhenSettled(ref, pending);
+    // Only server answers may reach the offline mirror and the saved copy.
+    return replacement.shown = replaced;
+  }
+  if (!offlineFirst) sent = replacementAnswer;
+  if (sent == null && launchCache != null && !offlineFirst) {
     final refresh = launchCache.mangas;
     sent = refresh.takeSettled();
     if (sent == null && !refresh.answered) {
@@ -135,7 +152,7 @@ Future<List<MangaDto>?> libraryMangaList(Ref ref) async {
           'source=launch-cache manga=${cached.length} '
           'ms=${fetchWatch.elapsedMilliseconds}\n',
         );
-        return cached;
+        return replacement.shown = cached;
       }
       refresh.markAnswered();
     }
@@ -183,6 +200,7 @@ Future<List<MangaDto>?> libraryMangaList(Ref ref) async {
   if (fromServer && list != null && launchCache != null) {
     unawaited(launchCache.writeMangas(list));
   }
+  if (list != null) replacement.shown = list;
   return list;
 }
 
